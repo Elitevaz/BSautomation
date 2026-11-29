@@ -31,6 +31,26 @@ $instances = @(
     }
 )
 
+# Match BlueStacks instance identifiers to their window titles.
+$configPath = Join-Path $PSScriptRoot "watchdog.local.json"
+
+$settings = Get-Content -LiteralPath $configPath -Raw -ErrorAction Stop |
+    ConvertFrom-Json -ErrorAction Stop
+
+$instanceWindowTitles = @{}
+
+foreach ($property in $settings.PSObject.Properties) {
+    $instanceWindowTitles[$property.Name] = [string]$property.Value
+}
+
+foreach ($instance in $instances) {
+    if ([string]::IsNullOrWhiteSpace($instanceWindowTitles[$instance.Name])) {
+        throw "Missing window title for $($instance.Name) in watchdog.local.json"
+    }
+}
+
+
+
 $logPath = "C:\BlueStacks\Watchdog\watchdog.log"
 New-Item -ItemType Directory -Force -Path (Split-Path $logPath) | Out-Null
 $hungChecksBeforeRecovery = 2
@@ -65,24 +85,45 @@ namespace Watchdog
 '@
 }
 
+$knownInstances = @{}
+
 function Get-InstanceProcess {
     param([string]$InstanceName)
 
-    # Match the complete value following --instance, not merely text
-    # that happens to contain the instance name.
-    $escapedInstanceName = [regex]::Escape($InstanceName)
+    $title = $instanceWindowTitles[$InstanceName]
 
-    $instanceArgumentPattern =
-        '(?i)(?:^|\s)--instance\s+(?:"?' +
-        $escapedInstanceName +
-        '"?)(?=\s|$)'
+    $matches = @(
+        Get-Process -Name HD-Player -ErrorAction SilentlyContinue |
+            Where-Object { $_.MainWindowTitle -ieq $title }
+    )
 
-    Get-CimInstance Win32_Process -Filter "Name = 'HD-Player.exe'" |
-        Where-Object {
-            $_.CommandLine -and
-            $_.CommandLine -match $instanceArgumentPattern
+    if ($matches.Count -gt 1) {
+        throw "More than one BlueStacks window matches $InstanceName."
+    }
+
+    if ($matches.Count -eq 1) {
+        $process = $matches[0]
+
+        if (
+    -not $knownInstances.ContainsKey($InstanceName) -or
+    $knownInstances[$InstanceName].ProcessId -ne $process.Id
+            ) {
+    Write-Log "Tracking $InstanceName with process ID $($process.Id)."
+    }
+
+
+        $knownInstances[$InstanceName] = @{
+            ProcessId      = $process.Id
+            StartTimeTicks = $process.StartTime.ToUniversalTime().Ticks
         }
+
+        return [PSCustomObject]@{
+            ProcessId = $process.Id
+        }
+    }
 }
+
+
 
 function Test-InstanceWindowResponsive {
     param(
@@ -123,22 +164,51 @@ while ($true) {
             Select-Object -First 1
 
         if (-not $running) {
-            $hungCheckCounts[$instance.Name] = 0
+    $hungCheckCounts[$instance.Name] = 0
 
-            Write-Log "$($instance.Name) is not running. Starting it."
+    if (-not $knownInstances.ContainsKey($instance.Name)) {
+        Write-Log "$($instance.Name) window not found and no process was previously recorded. No restart attempted."
+        continue
+    }
 
-            try {
-                Start-Process `
-                    -FilePath $instance.File `
-                    -ArgumentList $instance.Args `
-                    -WorkingDirectory (Split-Path $instance.File)
+    $known = $knownInstances[$instance.Name]
+    $previousProcess = $null
 
-                Start-Sleep -Seconds 30
-            }
-            catch {
-                Write-Log "Failed to start $($instance.Name): $($_.Exception.Message)"
-            }
+    try {
+        $previousProcess = Get-Process -Id $known.ProcessId -ErrorAction Stop
+    }
+    catch {
+        if ($_.FullyQualifiedErrorId -notlike "NoProcessFoundForGivenId*") {
+            Write-Log "Could not check $($instance.Name) process: $($_.Exception.Message)"
+            continue
         }
+    }
+
+    if ($null -ne $previousProcess) {
+        Write-Log "$($instance.Name) window not found, but its recorded process ID is still in use. No restart attempted."
+        continue
+    }
+
+    # Allow only one launch attempt until the window is observed again.
+    [void]$knownInstances.Remove($instance.Name)
+
+    try {
+        Write-Log "$($instance.Name) recorded process has exited. Starting it."
+
+        Start-Process `
+            -FilePath $instance.File `
+            -ArgumentList $instance.Args `
+            -WorkingDirectory (Split-Path $instance.File) `
+            -ErrorAction Stop
+
+        Start-Sleep -Seconds 60
+    }
+    catch {
+        Write-Log "Failed to start $($instance.Name): $($_.Exception.Message)"
+    }
+}
+
+
         elseif (Test-InstanceWindowResponsive -InstanceProcess $running) {
             if (
                 $hungCheckCounts.ContainsKey($instance.Name) -and
