@@ -75,14 +75,41 @@ namespace Watchdog {
 '@
 }
 
+$unknownPlayers = @{}
 function Get-PlayerInventory {
+    $seen = @{}
     foreach ($row in (Get-CimInstance Win32_Process -Filter "Name = 'HD-Player.exe'" -ErrorAction Stop)) {
         if (!$row.CommandLine -or $row.CommandLine -notmatch '(?:^|\s)"?--instance"?(?:\s+|=)(?:"([^"]+)"|([^"\s]+))(?=\s|$)') {
-            throw "Cannot identify HD-Player PID $($row.ProcessId). Check permissions and launch arguments."
+            # A missing command line must not cancel checks for other players.
+            # Trust a previous observation only for the same process lifetime.
+            $name = $null
+            foreach ($candidate in $state.Keys) {
+                $known = $state[$candidate]
+                if ($row.CreationDate -and $known.Started -and $known.PlayerId -eq $row.ProcessId -and
+                    [math]::Abs(($known.Started - $row.CreationDate).TotalMilliseconds) -le 1) {
+                    $name = $candidate
+                    break
+                }
+            }
+            if (!$name) {
+                $identity = "$($row.ProcessId)/$($row.CreationDate)"
+                $seen[$identity] = $true
+                if (!$unknownPlayers.ContainsKey($identity)) {
+                    $reason = if ($row.CommandLine) { 'unrecognized arguments' } else { 'command line unavailable' }
+                    Write-Log "Ignoring unidentified HD-Player PID $($row.ProcessId) ($reason). Continuing scan."
+                }
+                $unknownPlayers[$identity] = $true
+                continue
+            }
         }
-        $name = $Matches[1]
-        if (!$name) { $name = $Matches[2] }
+        else {
+            $name = $Matches[1]
+            if (!$name) { $name = $Matches[2] }
+        }
         [pscustomobject]@{ Name = $name; Id = $row.ProcessId; Created = $row.CreationDate }
+    }
+    foreach ($identity in @($unknownPlayers.Keys)) {
+        if (!$seen.ContainsKey($identity)) { $unknownPlayers.Remove($identity) }
     }
 }
 
@@ -107,10 +134,23 @@ function Update-Player($Instance, $Players) {
     if (!$found.Count) {
         $entry.Failures = 0
         if ($now -lt $entry.Retry -or $now -lt $script:nextAction) { return }
+        # Avoid repeated launches when a player hands off to an unreadable process.
+        if (!$unknownPlayers.Count) { $entry.Unconfirmed = $false }
+        if ($entry.Unconfirmed) { return }
         $entry.Retry = $now.AddSeconds($retrySeconds)
         $script:nextAction = $now.AddSeconds($launchSpacing)
         Write-Log "Starting missing instance $name."
-        Start-Process -FilePath $Instance.File -ArgumentList $Instance.Args -WorkingDirectory (Split-Path $Instance.File) -ErrorAction Stop
+        $launched = Start-Process -FilePath $Instance.File -ArgumentList $Instance.Args -WorkingDirectory (Split-Path $Instance.File) -PassThru -ErrorAction Stop
+        $entry.Unconfirmed = $true
+        if ($launched) {
+            try {
+                $entry.Started = $null
+                $entry.PlayerId = $launched.Id
+                $entry.Started = $launched.StartTime
+                Write-Log "Launched $name PID $($launched.Id)."
+            }
+            finally { $launched.Dispose() }
+        }
         return
     }
 
@@ -124,6 +164,9 @@ function Update-Player($Instance, $Players) {
             [math]::Abs(($started - $row.Created).TotalMilliseconds) -gt 1) {
             throw "Process identity could not be verified for PID $($row.Id)."
         }
+        $entry.Unconfirmed = $false
+        $entry.PlayerId = $row.Id
+        $entry.Started = $started
         $key = "$($row.Id)/$($started.Ticks)"
         if ($entry.Key -ne $key) {
             $entry.Key = $key
