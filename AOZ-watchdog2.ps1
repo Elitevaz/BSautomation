@@ -1,6 +1,7 @@
-# Watchdog 2.01
+# Watchdog 2.02
 # Increment by 0.01 per release. Reserve 2.10 for verified freeze recovery.
-$watchdogVersion = '2.01'
+param([switch]$MonitorOnly)
+$watchdogVersion = '2.02'
 $script:nextReport = [datetime]::MinValue
 $instances = @(
     @{
@@ -51,12 +52,12 @@ function Write-Log([string]$Message) {
     catch { Write-Warning $_.Exception.Message }
 }
 
-if (-not ('Watchdog.WindowProbe201' -as [type])) {
+if (-not ('Watchdog.WindowProbe202' -as [type])) {
     Add-Type -ErrorAction Stop -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 namespace Watchdog {
-    public static class WindowProbe201 {
+    public static class WindowProbe202 {
         [DllImport("user32.dll")]
         static extern bool IsHungAppWindow(IntPtr window);
         [DllImport("user32.dll", SetLastError=true)]
@@ -139,7 +140,7 @@ function Get-PlayerInventory {
                     $reason = if ($row.CommandLine) { 'unrecognized arguments' } else { 'command line unavailable' }
                     Write-Log "Ignoring unidentified HD-Player PID $($row.ProcessId) ($reason). Continuing scan."
                 }
-                $unknownPlayers[$identity] = $true
+                $unknownPlayers[$identity] = $row.ProcessId
                 continue
             }
         }
@@ -156,13 +157,13 @@ function Get-PlayerInventory {
 
 function Get-WindowStatus($Process) {
     $Process.Refresh()
-    [Watchdog.WindowProbe201]::Check($Process.Id, $Process.MainWindowHandle)
+    [Watchdog.WindowProbe202]::Check($Process.Id, $Process.MainWindowHandle)
 }
 
 function Update-Player($Instance, $Players) {
     $name = $Instance.Name
     if (!$state.ContainsKey($name)) {
-        $state[$name] = @{ Key = ''; Failures = 0; Retry = [datetime]::MinValue }
+        $state[$name] = @{ NextRecovery = [datetime]::MinValue; Key = ''; Failures = 0; Retry = [datetime]::MinValue }
     }
     $entry = $state[$name]
     $now = Get-Date
@@ -175,14 +176,12 @@ function Update-Player($Instance, $Players) {
     if (!$found.Count) {
         $entry.Failures = 0
         if ($now -lt $entry.Retry -or $now -lt $script:nextAction) { return }
-        # Avoid repeated launches when a player hands off to an unreadable process.
-        if (!$unknownPlayers.Count) { $entry.Unconfirmed = $false }
-        if ($entry.Unconfirmed) { return }
+        # An unidentified player could already be this instance.
+        if ($MonitorOnly -or $unknownPlayers.Count) { return }
         $entry.Retry = $now.AddSeconds($retrySeconds)
         $script:nextAction = $now.AddSeconds($launchSpacing)
         Write-Log "Starting missing instance $name."
         $launched = Start-Process -FilePath $Instance.File -ArgumentList $Instance.Args -WorkingDirectory (Split-Path $Instance.File) -PassThru -ErrorAction Stop
-        $entry.Unconfirmed = $true
         if ($launched) {
             try {
                 $entry.Started = $null
@@ -236,7 +235,6 @@ function Update-Player($Instance, $Players) {
         }
         if ($verified) { $entry.Warning = $null }
         $entry.Trusted = $verified
-        $entry.Unconfirmed = $false
         $entry.PlayerId = $row.Id
         $entry.Started = $started
         $key = "$($row.Id)/$($started.Ticks)"
@@ -247,9 +245,17 @@ function Update-Player($Instance, $Players) {
         }
         if ($now -lt $started.AddSeconds($startupGrace)) { return }
         $status = Get-WindowStatus $player
+        $enabled = $verified -and !$MonitorOnly -and !$unknownPlayers.Count -and ($now -ge $entry.NextRecovery)
         if ($report) {
-            Write-Log "$name PID $($row.Id) window=$status recoveryEnabled=$verified"
+            Write-Log "$name PID $($row.Id) window=$status recoveryEnabled=$enabled"
         }
+        if ($status -eq 'No main window') {
+            if (!$entry.NoWindow -or $report) { Write-Log "$name PID $($row.Id) no main window. Waiting without recovery." }
+            $entry.NoWindow = $true
+            $entry.Failures = 0
+            return
+        }
+        $entry.NoWindow = $false
         if ($status -eq 'OK') {
             if ($entry.Failures) { Write-Log "$name responding again." }
             $entry.Failures = 0
@@ -263,13 +269,15 @@ function Update-Player($Instance, $Players) {
             Write-Log "$name PID $($row.Id) recovery blocked. $reason."
             return
         }
+        if (!$enabled) { return }
         # Recheck before stopping. Only one recovery at a time during a shared stall.
-        if ($player.HasExited -or (Get-WindowStatus $player) -eq 'OK') {
+        if ($player.HasExited -or (Get-WindowStatus $player) -in @('OK','No main window')) {
             $entry.Failures = 0
             return
         }
         Write-Log "Force closing $name PID $($row.Id)."
         $player.Kill()
+        $entry.NextRecovery = (Get-Date).AddMinutes(15)
         $entry.Failures = 0
         $entry.Retry = (Get-Date).AddSeconds(5)
         $script:nextAction = $entry.Retry
@@ -288,6 +296,21 @@ function Invoke-WatchdogScan {
     $report = (Get-Date) -ge $script:nextReport
     if ($report) {
         Write-Log "Watchdog $watchdogVersion scan. Identified=$($players.Count) Unknown=$($unknownPlayers.Count)"
+        if ($unknownPlayers.Count) {
+            Write-Log 'Automatic actions paused. Unidentified players present.'
+            foreach ($playerId in $unknownPlayers.Values) {
+                $unknown = Get-Process -Id $playerId -ErrorAction SilentlyContinue
+                if (!$unknown) { continue }
+                try {
+                    if ($unknown.ProcessName -eq 'HD-Player') {
+                        $result = Get-WindowStatus $unknown
+                        Write-Log "Unidentified PID $playerId window=$result"
+                    }
+                }
+                catch { Write-Log "Cannot probe PID $playerId. $($_.Exception.Message)" }
+                finally { $unknown.Dispose() }
+            }
+        }
         $script:nextReport = (Get-Date).AddSeconds(60)
     }
     # Relaunch missing players before stopping another stalled player.
@@ -309,7 +332,7 @@ try {
     catch [Threading.AbandonedMutexException] { $owned = $true }
     if (!$owned) { throw 'Another watchdog is already running.' }
     New-Item -ItemType Directory -Force -Path (Split-Path $logPath) -ErrorAction Stop | Out-Null
-    Write-Log "Watchdog $watchdogVersion started. Monitoring six instances."
+    Write-Log "Watchdog $watchdogVersion started. Monitoring six instances. MonitorOnly=$MonitorOnly"
     while ($true) {
         Invoke-WatchdogScan
         Start-Sleep -Seconds $pollSeconds
