@@ -79,17 +79,25 @@ $unknownPlayers = @{}
 function Get-PlayerInventory {
     $seen = @{}
     foreach ($row in (Get-CimInstance Win32_Process -Filter "Name = 'HD-Player.exe'" -ErrorAction Stop)) {
+        $fromLaunch = $false
         if (!$row.CommandLine -or $row.CommandLine -notmatch '(?:^|\s)"?--instance"?(?:\s+|=)(?:"([^"]+)"|([^"\s]+))(?=\s|$)') {
             # A missing command line must not cancel checks for other players.
             # Trust a previous observation only for the same process lifetime.
             $name = $null
             foreach ($candidate in $state.Keys) {
                 $known = $state[$candidate]
-                if ($row.CreationDate -and $known.Started -and $known.PlayerId -eq $row.ProcessId -and
-                    [math]::Abs(($known.Started - $row.CreationDate).TotalMilliseconds) -le 1) {
-                    $name = $candidate
-                    break
+                if (!$known.Started -or $known.PlayerId -ne $row.ProcessId) { continue }
+                # Compare .NET times with .NET times, even when CIM omits CreationDate.
+                $current = Get-Process -Id $row.ProcessId -ErrorAction SilentlyContinue
+                if (!$current) { continue }
+                try {
+                    if ($current.StartTime -eq $known.Started) {
+                        $name = $candidate
+                        $fromLaunch = $true
+                        break
+                    }
                 }
+                finally { $current.Dispose() }
             }
             if (!$name) {
                 $identity = "$($row.ProcessId)/$($row.CreationDate)"
@@ -106,7 +114,7 @@ function Get-PlayerInventory {
             $name = $Matches[1]
             if (!$name) { $name = $Matches[2] }
         }
-        [pscustomobject]@{ Name = $name; Id = $row.ProcessId; Created = $row.CreationDate }
+        [pscustomobject]@{ Name = $name; Id = $row.ProcessId; Created = $row.CreationDate; Image = $row.ExecutablePath; FromCache = $fromLaunch }
     }
     foreach ($identity in @($unknownPlayers.Keys)) {
         if (!$seen.ContainsKey($identity)) { $unknownPlayers.Remove($identity) }
@@ -147,6 +155,7 @@ function Update-Player($Instance, $Players) {
                 $entry.Started = $null
                 $entry.PlayerId = $launched.Id
                 $entry.Started = $launched.StartTime
+                $entry.Trusted = $true
                 Write-Log "Launched $name PID $($launched.Id)."
             }
             finally { $launched.Dispose() }
@@ -160,10 +169,34 @@ function Update-Player($Instance, $Players) {
         # Acquire a handle before validating identity and retain it through recovery.
         $null = $player.Handle
         $started = $player.StartTime
-        if ($player.Path -ne $Instance.File -or !$row.Created -or
-            [math]::Abs(($started - $row.Created).TotalMilliseconds) -gt 1) {
-            throw "Process identity could not be verified for PID $($row.Id)."
+        if (!$started) { throw "Cannot read start time for PID $($row.Id)." }
+        $sameLifetime = $entry.PlayerId -eq $row.Id -and $entry.Started -eq $started
+        if ($row.FromCache -and !$sameLifetime) { throw "PID $($row.Id) changed during scan." }
+        $image = $player.Path
+        if (!$image) { $image = $row.Image }
+        $verified = $false
+        if ($image -and $image -ne $Instance.File) {
+            $reason = "Unexpected executable $image"
         }
+        elseif ($sameLifetime -and $entry.Trusted) {
+            $verified = $true
+        }
+        elseif (!$image) { $reason = 'Executable path unavailable' }
+        elseif (!$row.FromCache) {
+            # Re-read the instance argument while holding the process handle.
+            # CIM and .NET timestamps can differ even for the same live player.
+            $live = Get-CimInstance Win32_Process -Filter "Name = 'HD-Player.exe' AND ProcessId = $($row.Id)" -ErrorAction Stop
+            $pattern = '(?:^|\s)"?--instance"?(?:\s+|=)"?' + [regex]::Escape($name) + '"?(?=\s|$)'
+            $verified = $live.ProcessId -eq $row.Id -and $live.CommandLine -match $pattern
+            $reason = 'Could not reconfirm instance argument'
+        }
+        else { $reason = 'No verified launch or instance argument' }
+        if (!$verified -and $entry.Warning -ne $reason) {
+            Write-Log "$name PID $($row.Id) monitor only. $reason."
+            $entry.Warning = $reason
+        }
+        if ($verified) { $entry.Warning = $null }
+        $entry.Trusted = $verified
         $entry.Unconfirmed = $false
         $entry.PlayerId = $row.Id
         $entry.Started = $started
@@ -184,6 +217,10 @@ function Update-Player($Instance, $Players) {
         Write-Log "$name PID $($row.Id) failed check $($entry.Failures) of $failureLimit. $status."
         if ($entry.Failures -lt $failureLimit -or $now -lt $script:nextAction) { return }
 
+        if (!$verified) {
+            Write-Log "$name PID $($row.Id) recovery blocked. $reason."
+            return
+        }
         # Recheck before stopping. Only one recovery at a time during a shared stall.
         if ($player.HasExited -or (Get-WindowStatus $player) -eq 'OK') {
             $entry.Failures = 0
