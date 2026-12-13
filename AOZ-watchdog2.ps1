@@ -1,7 +1,7 @@
-# Watchdog 2.02
+# Watchdog 2.03
 # Increment by 0.01 per release. Reserve 2.10 for verified freeze recovery.
 param([switch]$MonitorOnly)
-$watchdogVersion = '2.02'
+$watchdogVersion = '2.03'
 $script:nextReport = [datetime]::MinValue
 $instances = @(
     @{
@@ -109,18 +109,40 @@ namespace Watchdog {
 '@
 }
 
+$titleMap = @{}
+function Import-PlayerTitles([string]$Path) {
+    if (!(Test-Path -LiteralPath $Path)) { return }
+    $config = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    foreach ($instance in $instances) {
+        $title = $config.($instance.Name)
+        if ($title -isnot [string] -or [string]::IsNullOrWhiteSpace($title)) {
+            throw "Missing title for $($instance.Name) in watchdog.local.json"
+        }
+        if ($titleMap.ContainsKey($title)) { throw 'Duplicate window titles in watchdog.local.json' }
+        $titleMap[$title] = $instance.Name
+    }
+}
+function Test-PlayerOwner($Row) {
+    try {
+        $owner = Invoke-CimMethod -InputObject $Row -MethodName GetOwnerSid -OperationTimeoutSec 5 -ErrorAction Stop
+        return ($owner.ReturnValue -eq 0 -and $owner.Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    }
+    catch { return $false }
+}
+
 $unknownPlayers = @{}
 function Get-PlayerInventory {
     $seen = @{}
     foreach ($row in (Get-CimInstance Win32_Process -Filter "Name = 'HD-Player.exe'" -ErrorAction Stop)) {
         $fromLaunch = $false
+        $matchedTitle = $null
         if (!$row.CommandLine -or $row.CommandLine -notmatch '(?:^|\s)"?--instance"?(?:\s+|=)(?:"([^"]+)"|([^"\s]+))(?=\s|$)') {
             # A missing command line must not cancel checks for other players.
             # Trust a previous observation only for the same process lifetime.
             $name = $null
             foreach ($candidate in $state.Keys) {
                 $known = $state[$candidate]
-                if (!$known.Started -or $known.PlayerId -ne $row.ProcessId) { continue }
+                if ($known.ByTitle -or !$known.Started -or $known.PlayerId -ne $row.ProcessId) { continue }
                 # Compare .NET times with .NET times, even when CIM omits CreationDate.
                 $current = Get-Process -Id $row.ProcessId -ErrorAction SilentlyContinue
                 if (!$current) { continue }
@@ -132,6 +154,19 @@ function Get-PlayerInventory {
                     }
                 }
                 finally { $current.Dispose() }
+            }
+            if (!$name -and $titleMap.Count -and !$row.CommandLine) {
+                $candidateProcess = Get-Process -Id $row.ProcessId -ErrorAction SilentlyContinue
+                if ($candidateProcess) {
+                    try {
+                        $title = $candidateProcess.MainWindowTitle
+                        if ($title -and $titleMap.ContainsKey($title) -and (Test-PlayerOwner $row)) {
+                            $matchedTitle = $title
+                            $name = $titleMap[$title]
+                        }
+                    }
+                    finally { $candidateProcess.Dispose() }
+                }
             }
             if (!$name) {
                 $identity = "$($row.ProcessId)/$($row.CreationDate)"
@@ -148,7 +183,7 @@ function Get-PlayerInventory {
             $name = $Matches[1]
             if (!$name) { $name = $Matches[2] }
         }
-        [pscustomobject]@{ Name = $name; Id = $row.ProcessId; Created = $row.CreationDate; Image = $row.ExecutablePath; FromCache = $fromLaunch }
+        [pscustomobject]@{ Name = $name; Id = $row.ProcessId; Created = $row.CreationDate; Image = $row.ExecutablePath; FromCache = $fromLaunch; Title = $matchedTitle }
     }
     foreach ($identity in @($unknownPlayers.Keys)) {
         if (!$seen.ContainsKey($identity)) { $unknownPlayers.Remove($identity) }
@@ -187,6 +222,7 @@ function Update-Player($Instance, $Players) {
                 $entry.Started = $null
                 $entry.PlayerId = $launched.Id
                 $entry.Started = $launched.StartTime
+                $entry.ByTitle = $false
                 $entry.Trusted = $true
                 Write-Log "Launched $name PID $($launched.Id)."
             }
@@ -216,6 +252,10 @@ function Update-Player($Instance, $Players) {
         if ($image -and $image -ne $Instance.File) {
             $reason = "Unexpected executable $image"
         }
+        elseif ($row.Title) {
+            $verified = $image -eq $Instance.File -and $player.MainWindowTitle -eq $row.Title
+            $reason = 'Executable path unavailable or window title changed'
+        }
         elseif ($sameLifetime -and $entry.Trusted) {
             $verified = $true
         }
@@ -234,6 +274,7 @@ function Update-Player($Instance, $Players) {
             $entry.Warning = $reason
         }
         if ($verified) { $entry.Warning = $null }
+        $entry.ByTitle = [bool]$row.Title
         $entry.Trusted = $verified
         $entry.PlayerId = $row.Id
         $entry.Started = $started
@@ -241,13 +282,13 @@ function Update-Player($Instance, $Players) {
         if ($entry.Key -ne $key) {
             $entry.Key = $key
             $entry.Failures = 0
-            Write-Log "Tracking $name PID $($row.Id)."
+            Write-Log "Tracking $name PID $($row.Id). TitleMatch=$($entry.ByTitle)"
         }
         if ($now -lt $started.AddSeconds($startupGrace)) { return }
         $status = Get-WindowStatus $player
         $enabled = $verified -and !$MonitorOnly -and !$unknownPlayers.Count -and ($now -ge $entry.NextRecovery)
         if ($report) {
-            Write-Log "$name PID $($row.Id) window=$status recoveryEnabled=$enabled"
+            Write-Log "$name PID $($row.Id) window=$status verified=$verified recoveryEnabled=$enabled"
         }
         if ($status -eq 'No main window') {
             if (!$entry.NoWindow -or $report) { Write-Log "$name PID $($row.Id) no main window. Waiting without recovery." }
@@ -275,6 +316,10 @@ function Update-Player($Instance, $Players) {
             $entry.Failures = 0
             return
         }
+        if ($row.Title -and $player.MainWindowTitle -ne $row.Title) {
+            $entry.Failures = 0
+            return
+        }
         Write-Log "Force closing $name PID $($row.Id)."
         $player.Kill()
         $entry.NextRecovery = (Get-Date).AddMinutes(15)
@@ -291,6 +336,11 @@ function Invoke-WatchdogScan {
     catch {
         foreach ($entry in $state.Values) { $entry.Failures = 0 }
         Write-Log "Skipping scan. $($_.Exception.Message)"
+        return
+    }
+    if (@($players | Group-Object Name | Where-Object { $_.Count -gt 1 }).Count) {
+        foreach ($entry in $state.Values) { $entry.Failures = 0 }
+        Write-Log 'Duplicate instance matches. Skipping scan.'
         return
     }
     $report = (Get-Date) -ge $script:nextReport
@@ -332,6 +382,8 @@ try {
     catch [Threading.AbandonedMutexException] { $owned = $true }
     if (!$owned) { throw 'Another watchdog is already running.' }
     New-Item -ItemType Directory -Force -Path (Split-Path $logPath) -ErrorAction Stop | Out-Null
+    Import-PlayerTitles (Join-Path $PSScriptRoot 'watchdog.local.json')
+    Write-Log "Loaded $($titleMap.Count) local window titles."
     Write-Log "Watchdog $watchdogVersion started. Monitoring six instances. MonitorOnly=$MonitorOnly"
     while ($true) {
         Invoke-WatchdogScan
