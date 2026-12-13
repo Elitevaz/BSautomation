@@ -1,7 +1,7 @@
-# Watchdog 2.03
+# Watchdog 2.04
 # Increment by 0.01 per release. Reserve 2.10 for verified freeze recovery.
 param([switch]$MonitorOnly)
-$watchdogVersion = '2.03'
+$watchdogVersion = '2.04'
 $script:nextReport = [datetime]::MinValue
 $instances = @(
     @{
@@ -52,12 +52,34 @@ function Write-Log([string]$Message) {
     catch { Write-Warning $_.Exception.Message }
 }
 
-if (-not ('Watchdog.WindowProbe202' -as [type])) {
+if (-not ('Watchdog.WindowProbe204' -as [type])) {
     Add-Type -ErrorAction Stop -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 namespace Watchdog {
-    public static class WindowProbe202 {
+    public static class WindowProbe204 {
+        [DllImport("kernel32.dll", SetLastError=true)]
+        static extern Microsoft.Win32.SafeHandles.SafeProcessHandle OpenProcess(
+            uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        static extern bool QueryFullProcessImageName(
+            Microsoft.Win32.SafeHandles.SafeProcessHandle handle, uint flags,
+            System.Text.StringBuilder path, ref int size);
+
+        public static Microsoft.Win32.SafeHandles.SafeProcessHandle Pin(int pid) {
+            // PROCESS_QUERY_LIMITED_INFORMATION keeps the PID bound during verification.
+            var handle = OpenProcess(0x1000, false, pid);
+            if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            return handle;
+        }
+        public static string Image(Microsoft.Win32.SafeHandles.SafeProcessHandle handle) {
+            int size = 32768;
+            var path = new System.Text.StringBuilder(size);
+            if (!QueryFullProcessImageName(handle, 0, path, ref size))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            return path.ToString();
+        }
+
         [DllImport("user32.dll")]
         static extern bool IsHungAppWindow(IntPtr window);
         [DllImport("user32.dll", SetLastError=true)]
@@ -192,8 +214,11 @@ function Get-PlayerInventory {
 
 function Get-WindowStatus($Process) {
     $Process.Refresh()
-    [Watchdog.WindowProbe202]::Check($Process.Id, $Process.MainWindowHandle)
+    [Watchdog.WindowProbe204]::Check($Process.Id, $Process.MainWindowHandle)
 }
+
+function Open-PlayerIdentity($PlayerId) { [Watchdog.WindowProbe204]::Pin($PlayerId) }
+function Get-PlayerImage($Identity) { [Watchdog.WindowProbe204]::Image($Identity) }
 
 function Update-Player($Instance, $Players) {
     $name = $Instance.Name
@@ -232,10 +257,11 @@ function Update-Player($Instance, $Players) {
     }
 
     $row = $found[0]
+    $identityHandle = $null
     $player = Get-Process -Id $row.Id -ErrorAction Stop
     try {
         # Acquire a handle before validating identity and retain it through recovery.
-        try { $null = $player.Handle }
+        try { $identityHandle = Open-PlayerIdentity $row.Id }
         catch {
             $entry.Failures = 0
             $probe = Get-WindowStatus $player
@@ -246,8 +272,10 @@ function Update-Player($Instance, $Players) {
         if (!$started) { throw "Cannot read start time for PID $($row.Id)." }
         $sameLifetime = $entry.PlayerId -eq $row.Id -and $entry.Started -eq $started
         if ($row.FromCache -and !$sameLifetime) { throw "PID $($row.Id) changed during scan." }
-        $image = $player.Path
-        if (!$image) { $image = $row.Image }
+        $image = $null
+        try { $image = Get-PlayerImage $identityHandle }
+        catch { Write-Log "$name PID $($row.Id) image query failed. $($_.Exception.Message)" }
+        if (!$image) { $image = $player.Path }
         $verified = $false
         if ($image -and $image -ne $Instance.File) {
             $reason = "Unexpected executable $image"
@@ -310,25 +338,49 @@ function Update-Player($Instance, $Players) {
             Write-Log "$name PID $($row.Id) recovery blocked. $reason."
             return
         }
-        if (!$enabled) { return }
+        if (!$enabled) {
+            $pause = if ($MonitorOnly) { 'MonitorOnly' }
+                     elseif ($unknownPlayers.Count) { 'Unidentified players present' }
+                     else { "Retry after $($entry.NextRecovery)" }
+            Write-Log "$name PID $($row.Id) recovery paused. $pause."
+            return
+        }
         # Recheck before stopping. Only one recovery at a time during a shared stall.
         if ($player.HasExited -or (Get-WindowStatus $player) -in @('OK','No main window')) {
             $entry.Failures = 0
             return
         }
         if ($row.Title -and $player.MainWindowTitle -ne $row.Title) {
+            Write-Log "$name PID $($row.Id) recovery cancelled. Window title changed."
             $entry.Failures = 0
             return
         }
         Write-Log "Force closing $name PID $($row.Id)."
-        $player.Kill()
+        # A termination request can return while the player is still running.
+        $entry.NextRecovery = (Get-Date).AddSeconds(60)
+        try {
+            $player.Kill()
+            if (!$player.WaitForExit(5000)) {
+                Write-Log "$name PID $($row.Id) exit unconfirmed after 5 seconds. Recheck before retry in 60 seconds."
+                return
+            }
+        }
+        catch {
+            $detail = $_.Exception.GetBaseException()
+            Write-Log "$name PID $($row.Id) close or exit check failed. $($detail.Message) NativeError=$($detail.NativeErrorCode). Retry in 60 seconds."
+            return
+        }
+        Write-Log "$name PID $($row.Id) exit confirmed."
         $entry.NextRecovery = (Get-Date).AddMinutes(15)
         $entry.Failures = 0
         $entry.Retry = (Get-Date).AddSeconds(5)
         $script:nextAction = $entry.Retry
         # The next inventory must confirm exit before relaunch.
     }
-    finally { $player.Dispose() }
+    finally {
+        if ($identityHandle) { $identityHandle.Dispose() }
+        $player.Dispose()
+    }
 }
 
 function Invoke-WatchdogScan {
