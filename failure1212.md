@@ -67,3 +67,29 @@
 2026-12-12 21:25:03 Starting missing instance Pie64_7.
 2026-12-12 21:25:03 Launched Pie64_7 PID 268848.
 2026-12-12 21:28:08 Skipping scan. The WBEM Server is shutting down.
+
+
+2026-12-12 22:50:04 Watchdog 2.02 started. Monitoring six instances. MonitorOnly=False
+2026-12-12 22:50:04 Ignoring unidentified HD-Player PID 229700 (command line unavailable). Continuing scan.
+2026-12-12 22:50:04 Ignoring unidentified HD-Player PID 226288 (command line unavailable). Continuing scan.
+2026-12-12 22:50:04 Ignoring unidentified HD-Player PID 251344 (command line unavailable). Continuing scan.
+2026-12-12 22:50:04 Watchdog 2.02 scan. Identified=0 Unknown=3
+2026-12-12 22:50:04 Automatic actions paused. Unidentified players present.
+2026-12-12 22:50:04 Unidentified PID 251344 window=OK
+2026-12-12 22:50:04 Unidentified PID 229700 window=Windows reports hung window 6620522
+2026-12-12 22:50:04 Unidentified PID 226288 window=OK
+2026-12-12 22:51:10 Watchdog 2.02 scan. Identified=0 Unknown=3
+2026-12-12 22:51:10 Automatic actions paused. Unidentified players present.
+2026-12-12 22:51:10 Unidentified PID 251344 window=OK
+2026-12-12 22:51:10 Unidentified PID 229700 window=Windows reports hung window 6620522
+2026-12-12 22:51:10 Unidentified PID 226288 window=OK
+2026-12-12 22:52:14 Watchdog 2.02 scan. Identified=0 Unknown=3
+2026-12-12 22:52:14 Automatic actions paused. Unidentified players present.
+2026-12-12 22:52:14 Unidentified PID 251344 window=OK
+2026-12-12 22:52:15 Unidentified PID 229700 window=Windows reports hung window 6620522
+2026-12-12 22:52:15 Unidentified PID 226288 window=OK
+2026-12-12 22:53:19 Watchdog 2.02 scan. Identified=0 Unknown=3
+2026-12-12 22:53:19 Automatic actions paused. Unidentified players present.
+2026-12-12 22:53:19 Unidentified PID 251344 window=OK
+2026-12-12 22:53:19 Unidentified PID 229700 window=Windows reports hung window 6620522
+2026-12-12 22:53:19 Unidentified PID 226288 window=OK
