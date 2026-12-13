@@ -1,3 +1,7 @@
+# Watchdog 2.01
+# Increment by 0.01 per release. Reserve 2.10 for verified freeze recovery.
+$watchdogVersion = '2.01'
+$script:nextReport = [datetime]::MinValue
 $instances = @(
     @{
         Name = "Pie64_6"
@@ -47,19 +51,48 @@ function Write-Log([string]$Message) {
     catch { Write-Warning $_.Exception.Message }
 }
 
-if (-not ('Watchdog.WindowProbe' -as [type])) {
+if (-not ('Watchdog.WindowProbe201' -as [type])) {
     Add-Type -ErrorAction Stop -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 namespace Watchdog {
-    public static class WindowProbe {
+    public static class WindowProbe201 {
         [DllImport("user32.dll")]
         static extern bool IsHungAppWindow(IntPtr window);
         [DllImport("user32.dll", SetLastError=true)]
         static extern IntPtr SendMessageTimeoutW(IntPtr window, uint msg,
             IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
 
-        public static string Check(IntPtr window) {
+        delegate bool Callback(IntPtr hwnd, IntPtr data);
+        [DllImport("user32.dll", SetLastError=true)]
+        static extern bool EnumWindows(Callback callback, IntPtr data);
+        [DllImport("user32.dll")]
+        static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+
+        public static string Check(uint pid, IntPtr main) {
+            // A visible player window can have a different UI thread from the main window.
+            string failure = null;
+            int count = 0;
+            bool complete = EnumWindows(delegate(IntPtr hwnd, IntPtr data) {
+                uint owner;
+                GetWindowThreadProcessId(hwnd, out owner);
+                if (owner != pid || !IsWindowVisible(hwnd)) return true;
+                count++;
+                if (IsHungAppWindow(hwnd)) {
+                    failure = "Windows reports hung window " + hwnd;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            if (failure != null) return failure;
+            if (!complete) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            if (main == IntPtr.Zero && count > 0) return "OK";
+            return Ping(main);
+        }
+
+        static string Ping(IntPtr window) {
             if (window == IntPtr.Zero) return "No main window";
             if (IsHungAppWindow(window)) return "Windows reports a hang";
             IntPtr result;
@@ -123,7 +156,7 @@ function Get-PlayerInventory {
 
 function Get-WindowStatus($Process) {
     $Process.Refresh()
-    [Watchdog.WindowProbe]::Check($Process.MainWindowHandle)
+    [Watchdog.WindowProbe201]::Check($Process.Id, $Process.MainWindowHandle)
 }
 
 function Update-Player($Instance, $Players) {
@@ -167,7 +200,13 @@ function Update-Player($Instance, $Players) {
     $player = Get-Process -Id $row.Id -ErrorAction Stop
     try {
         # Acquire a handle before validating identity and retain it through recovery.
-        $null = $player.Handle
+        try { $null = $player.Handle }
+        catch {
+            $entry.Failures = 0
+            $probe = Get-WindowStatus $player
+            Write-Log "$name PID $($row.Id) monitor only. Window=$probe. Cannot open process handle. $($_.Exception.Message)"
+            return
+        }
         $started = $player.StartTime
         if (!$started) { throw "Cannot read start time for PID $($row.Id)." }
         $sameLifetime = $entry.PlayerId -eq $row.Id -and $entry.Started -eq $started
@@ -208,6 +247,9 @@ function Update-Player($Instance, $Players) {
         }
         if ($now -lt $started.AddSeconds($startupGrace)) { return }
         $status = Get-WindowStatus $player
+        if ($report) {
+            Write-Log "$name PID $($row.Id) window=$status recoveryEnabled=$verified"
+        }
         if ($status -eq 'OK') {
             if ($entry.Failures) { Write-Log "$name responding again." }
             $entry.Failures = 0
@@ -243,6 +285,11 @@ function Invoke-WatchdogScan {
         Write-Log "Skipping scan. $($_.Exception.Message)"
         return
     }
+    $report = (Get-Date) -ge $script:nextReport
+    if ($report) {
+        Write-Log "Watchdog $watchdogVersion scan. Identified=$($players.Count) Unknown=$($unknownPlayers.Count)"
+        $script:nextReport = (Get-Date).AddSeconds(60)
+    }
     # Relaunch missing players before stopping another stalled player.
     $activeNames = @($players | ForEach-Object { $_.Name })
     $ordered = $instances | Sort-Object -Property @{ Expression = { [int]($activeNames -contains $_.Name) } }, @{ Expression = { [array]::IndexOf($instances, $_) } }
@@ -262,7 +309,7 @@ try {
     catch [Threading.AbandonedMutexException] { $owned = $true }
     if (!$owned) { throw 'Another watchdog is already running.' }
     New-Item -ItemType Directory -Force -Path (Split-Path $logPath) -ErrorAction Stop | Out-Null
-    Write-Log 'Watchdog started. Monitoring six instances.'
+    Write-Log "Watchdog $watchdogVersion started. Monitoring six instances."
     while ($true) {
         Invoke-WatchdogScan
         Start-Sleep -Seconds $pollSeconds
