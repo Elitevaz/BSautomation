@@ -1,7 +1,7 @@
-# Watchdog 2.05
+# Watchdog 2.06
 # Increment by 0.01 per release. Reserve 2.10 for verified freeze recovery.
-param([switch]$MonitorOnly)
-$watchdogVersion = '2.05'
+param([switch]$MonitorOnly, [switch]$LearnLoader)
+$watchdogVersion = '2.06'
 $script:nextReport = [datetime]::MinValue
 $instances = @(
     @{
@@ -38,7 +38,7 @@ $instances = @(
 
 $pollSeconds = 10
 $launchSpacing = 20
-$startupGrace = 120
+$startupGrace = 15
 $retrySeconds = 120
 # One full scan interval between failures, then an immediate final recheck.
 $failureLimit = 2
@@ -133,6 +133,91 @@ namespace Watchdog {
 }
 
 $titleMap = @{}
+# Only compare with a user-confirmed stuck loader. Never classify idle apps by inactivity.
+if (-not ('Watchdog.Loader206' -as [type])) {
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace Watchdog {
+    public static class Loader206 {
+        [StructLayout(LayoutKind.Sequential)] struct Point { public int x,y; }
+        [StructLayout(LayoutKind.Sequential)] struct Rect { public int left,top,right,bottom; }
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr w,out Rect r);
+        [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr w,ref Point p);
+        [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w,out int id);
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr w);
+        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr w);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr w,IntPtr dc);
+        [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc,int x,int y);
+
+        public static int[] Sample(IntPtr window,int pid) {
+            Rect r;
+            Point origin = new Point();
+            if (window == IntPtr.Zero || IsIconic(window) || !GetClientRect(window,out r)
+                || r.right < 100 || r.bottom < 100 || !ClientToScreen(window,ref origin)) return null;
+            IntPtr dc = GetDC(IntPtr.Zero);
+            if (dc == IntPtr.Zero) return null;
+            try {
+                int[] pixels = new int[120];
+                for (int i=0; i<pixels.Length; i++) {
+                    Point p = new Point();
+                    p.x = origin.x + r.right*(10+7*(i%12))/100;
+                    p.y = origin.y + r.bottom*(14+9*(i/12))/100;
+                    int owner;
+                    GetWindowThreadProcessId(WindowFromPoint(p),out owner);
+                    if (owner != pid) return null;
+                    uint color = GetPixel(dc,p.x,p.y);
+                    if (color == 0xffffffff) return null;
+                    pixels[i] = (int)color;
+                }
+                return pixels;
+            } finally { ReleaseDC(IntPtr.Zero,dc); }
+        }
+        public static bool Matches(int[] a,int[] b) {
+            if(a==null || b==null || a.Length!=120 || b.Length!=120) return false;
+            int changed=0;
+            for(int i=0;i<a.Length;i++) {
+                for(int shift=0;shift<=16;shift+=8) {
+                    if(Math.Abs(((a[i]>>shift)&255)-((b[i]>>shift)&255))>12) {
+                        changed++;
+                        break;
+                    }
+                }
+            }
+            return changed<=4;
+        }
+    }
+}
+'@
+}
+$loaderReference = $null
+function Get-LoaderState($Player) {
+    if (!$loaderReference) { return 'Disabled' }
+    $sample = [Watchdog.Loader206]::Sample($Player.MainWindowHandle,$Player.Id)
+    if (!$sample) { return 'Unavailable' }
+    if ([Watchdog.Loader206]::Matches($loaderReference,$sample)) { return 'Loader' }
+    return 'Different'
+}
+
+function Save-LoaderReference($Path) {
+    Write-Host 'Within 8 seconds select the stuck BlueStacks loader. Keep it fully visible.'
+    Start-Sleep -Seconds 8
+    $front = [Watchdog.Loader206]::GetForegroundWindow()
+    $target = Get-Process -Name HD-Player | Where-Object { $_.MainWindowHandle -eq $front } | Select-Object -First 1
+    if (!$target) { throw 'Select a BlueStacks main window and try again.' }
+    $first = [Watchdog.Loader206]::Sample($front,$target.Id)
+    Start-Sleep -Seconds 3
+    $last = [Watchdog.Loader206]::Sample($front,$target.Id)
+    if (![Watchdog.Loader206]::Matches($first,$last) -or @($first | Sort-Object -Unique).Count -lt 6) {
+        throw 'Cannot learn a clear, stable loader. Keep the entire window visible.'
+    }
+    if ((Read-Host "Confirm $($target.MainWindowTitle) is stuck at 1-5 percent. Type YES") -ne 'YES') { return }
+    ConvertTo-Json -InputObject $last -Compress | Set-Content -LiteralPath $Path -ErrorAction Stop
+    Write-Host "Saved local loader reference to $Path. Restart Watchdog to use it."
+}
+
 function Import-PlayerTitles([string]$Path) {
     if (!(Test-Path -LiteralPath $Path)) { return }
     $config = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
@@ -309,13 +394,50 @@ function Update-Player($Instance, $Players) {
         $entry.Started = $started
         $key = "$($row.Id)/$($started.Ticks)"
         if ($entry.Key -ne $key) {
+            $entry.CheckLoader = $true
+            $entry.LoaderSeen = $false
+            $entry.FailKind = $null
             $entry.Key = $key
             $entry.Failures = 0
             Write-Log "Tracking $name PID $($row.Id). TitleMatch=$($entry.ByTitle)"
         }
-        if ($now -lt $started.AddSeconds($startupGrace)) { return }
+        $age = ($now - $started).TotalSeconds
+        if ($age -lt $startupGrace) {
+            $script:holdLaunches = $true
+            return
+        }
         $status = Get-WindowStatus $player
-        $enabled = $verified -and !$MonitorOnly -and !$unknownPlayers.Count -and ($now -ge $entry.NextRecovery)
+        $visual = $false
+        if ($entry.CheckLoader) {
+            $view = Get-LoaderState $player
+            if ($view -eq 'Loader') {
+                $entry.LoaderSeen = $true
+                $visual = $true
+                $status = 'Stuck loader reference matched'
+            }
+            elseif ($view -eq 'Unavailable') {
+                if ($entry.LoaderSeen -or $age -lt 120) {
+                    $script:holdLaunches = $true
+                    if ($report) { Write-Log "$name loader obscured. Waiting for a visible window or exit." }
+                }
+                else { $entry.CheckLoader = $false }
+            }
+            else {
+                $entry.LoaderSeen = $false
+                $entry.CheckLoader = $false
+            }
+        }
+        # One extra early recovery for a replacement that fails during boot.
+        # Separate retry timer prevents a launch/kill loop.
+        $bootFailure = $visual -or ($age -lt 120 -and $status -notin @('OK','No main window'))
+        if ($bootFailure -or ($age -lt 120 -and $status -eq 'No main window')) {
+            $script:holdLaunches = $true
+        }
+        $allowedAt = $entry.NextRecovery
+        if ($bootFailure -and $entry.BootRetry -and $now -ge $entry.BootRetry) {
+            $allowedAt = $entry.BootRetry
+        }
+        $enabled = $verified -and !$MonitorOnly -and !$unknownPlayers.Count -and ($now -ge $allowedAt)
         if ($report) {
             Write-Log "$name PID $($row.Id) window=$status verified=$verified recoveryEnabled=$enabled"
         }
@@ -330,6 +452,10 @@ function Update-Player($Instance, $Players) {
             if ($entry.Failures) { Write-Log "$name responding again." }
             $entry.Failures = 0
             return
+        }
+        if ($entry.FailKind -ne $visual) {
+            $entry.FailKind = $visual
+            $entry.Failures = 0
         }
         $entry.Failures++
         Write-Log "$name PID $($row.Id) failed check $($entry.Failures) of $failureLimit. $status."
@@ -349,7 +475,10 @@ function Update-Player($Instance, $Players) {
             return
         }
         # Recheck before stopping. Only one recovery at a time during a shared stall.
-        if ($player.HasExited -or (Get-WindowStatus $player) -in @('OK','No main window')) {
+        $player.Refresh()
+        if ($player.HasExited -or
+            ($visual -and (Get-LoaderState $player) -ne 'Loader') -or
+            (!$visual -and (Get-WindowStatus $player) -in @('OK','No main window'))) {
             $entry.Failures = 0
             return
         }
@@ -361,6 +490,7 @@ function Update-Player($Instance, $Players) {
         Write-Log "Force closing $name PID $($row.Id)."
         # A termination request can return while the player is still running.
         $entry.NextRecovery = (Get-Date).AddSeconds(60)
+        $entry.BootRetry = $entry.NextRecovery
         try {
             $script:closeAttempted = $true
             $player.Kill()
@@ -376,9 +506,17 @@ function Update-Player($Instance, $Players) {
         }
         Write-Log "$name PID $($row.Id) exit confirmed."
         $entry.NextRecovery = (Get-Date).AddMinutes(15)
+        if ($bootFailure) {
+            $entry.BootRetry = $entry.NextRecovery
+            $entry.Retry = (Get-Date).AddSeconds(60)
+        }
+        else {
+            $entry.BootRetry = Get-Date
+            $entry.Retry = (Get-Date).AddSeconds(5)
+        }
         $entry.Failures = 0
-        $entry.Retry = (Get-Date).AddSeconds(5)
-        if ($entry.Retry -gt $script:nextAction) { $script:nextAction = $entry.Retry }
+        $settle = (Get-Date).AddSeconds(5)
+        if ($settle -gt $script:nextAction) { $script:nextAction = $settle }
         # The next inventory must confirm exit before relaunch.
     }
     finally {
@@ -433,6 +571,13 @@ function Invoke-WatchdogScan {
     }
 }
 
+$loaderPath = Join-Path $env:LOCALAPPDATA 'AOZ-loader-v1.json'
+if ($LearnLoader) { Save-LoaderReference $loaderPath; return }
+if (Test-Path -LiteralPath $loaderPath) {
+    $loaderReference = [int[]](Get-Content -LiteralPath $loaderPath -Raw | ConvertFrom-Json -ErrorAction Stop)
+    if ($loaderReference.Count -ne 120) { throw 'Invalid loader reference.' }
+}
+
 $mutex = [Threading.Mutex]::new($false, 'Local\AgeOfOriginsWatchdog')
 $owned = $false
 try {
@@ -442,7 +587,7 @@ try {
     New-Item -ItemType Directory -Force -Path (Split-Path $logPath) -ErrorAction Stop | Out-Null
     Import-PlayerTitles (Join-Path $PSScriptRoot 'watchdog.local.json')
     Write-Log "Loaded $($titleMap.Count) local window titles."
-    Write-Log "Watchdog $watchdogVersion started. Monitoring six instances. MonitorOnly=$MonitorOnly"
+    Write-Log "Watchdog $watchdogVersion started. LoaderReference=$([bool]$loaderReference) MonitorOnly=$MonitorOnly"
     while ($true) {
         Invoke-WatchdogScan
         Start-Sleep -Seconds $pollSeconds
