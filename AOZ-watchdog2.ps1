@@ -1,7 +1,7 @@
-# Watchdog 2.04
+# Watchdog 2.05
 # Increment by 0.01 per release. Reserve 2.10 for verified freeze recovery.
 param([switch]$MonitorOnly)
-$watchdogVersion = '2.04'
+$watchdogVersion = '2.05'
 $script:nextReport = [datetime]::MinValue
 $instances = @(
     @{
@@ -40,7 +40,8 @@ $pollSeconds = 10
 $launchSpacing = 20
 $startupGrace = 120
 $retrySeconds = 120
-$failureLimit = 3
+# One full scan interval between failures, then an immediate final recheck.
+$failureLimit = 2
 $logPath = 'C:\BlueStacks\Watchdog\watchdog.log'
 $state = @{}
 $script:nextAction = [datetime]::MinValue
@@ -237,7 +238,7 @@ function Update-Player($Instance, $Players) {
         $entry.Failures = 0
         if ($now -lt $entry.Retry -or $now -lt $script:nextAction) { return }
         # An unidentified player could already be this instance.
-        if ($MonitorOnly -or $unknownPlayers.Count) { return }
+        if ($MonitorOnly -or $unknownPlayers.Count -or $script:holdLaunches) { return }
         $entry.Retry = $now.AddSeconds($retrySeconds)
         $script:nextAction = $now.AddSeconds($launchSpacing)
         Write-Log "Starting missing instance $name."
@@ -332,7 +333,9 @@ function Update-Player($Instance, $Players) {
         }
         $entry.Failures++
         Write-Log "$name PID $($row.Id) failed check $($entry.Failures) of $failureLimit. $status."
-        if ($entry.Failures -lt $failureLimit -or $now -lt $script:nextAction) { return }
+        # Launch spacing must never delay closing a confirmed hung player.
+        if ($enabled) { $script:holdLaunches = $true }
+        if ($entry.Failures -lt $failureLimit -or $script:closeAttempted) { return }
 
         if (!$verified) {
             Write-Log "$name PID $($row.Id) recovery blocked. $reason."
@@ -359,6 +362,7 @@ function Update-Player($Instance, $Players) {
         # A termination request can return while the player is still running.
         $entry.NextRecovery = (Get-Date).AddSeconds(60)
         try {
+            $script:closeAttempted = $true
             $player.Kill()
             if (!$player.WaitForExit(5000)) {
                 Write-Log "$name PID $($row.Id) exit unconfirmed after 5 seconds. Recheck before retry in 60 seconds."
@@ -374,7 +378,7 @@ function Update-Player($Instance, $Players) {
         $entry.NextRecovery = (Get-Date).AddMinutes(15)
         $entry.Failures = 0
         $entry.Retry = (Get-Date).AddSeconds(5)
-        $script:nextAction = $entry.Retry
+        if ($entry.Retry -gt $script:nextAction) { $script:nextAction = $entry.Retry }
         # The next inventory must confirm exit before relaunch.
     }
     finally {
@@ -415,9 +419,11 @@ function Invoke-WatchdogScan {
         }
         $script:nextReport = (Get-Date).AddSeconds(60)
     }
-    # Relaunch missing players before stopping another stalled player.
+    # Check existing players first. Allow at most one close attempt per scan.
+    $script:holdLaunches = $false
+    $script:closeAttempted = $false
     $activeNames = @($players | ForEach-Object { $_.Name })
-    $ordered = $instances | Sort-Object -Property @{ Expression = { [int]($activeNames -contains $_.Name) } }, @{ Expression = { [array]::IndexOf($instances, $_) } }
+    $ordered = $instances | Sort-Object -Property @{ Expression = { [int]($activeNames -notcontains $_.Name) } }, @{ Expression = { [array]::IndexOf($instances, $_) } }
     foreach ($instance in $ordered) {
         try { Update-Player $instance $players }
         catch {
